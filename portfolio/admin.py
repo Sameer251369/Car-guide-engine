@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Brand, Vehicle, VehicleVariant, VehicleImage
+from .models import Brand, Vehicle, VehicleVariant, VehicleImage, Reel
 
 class VehicleVariantInline(admin.TabularInline):
     model = VehicleVariant
@@ -29,3 +29,10 @@ class VehicleVariantAdmin(admin.ModelAdmin):
     list_display = ('vehicle', 'variant_name', 'ex_showroom_price', 'transmission', 'fuel_type')
     list_filter = ('vehicle__brand', 'transmission')
     search_fields = ('vehicle__name', 'variant_name')
+
+
+@admin.register(Reel)
+class ReelAdmin(admin.ModelAdmin):
+    list_display = ('title', 'is_published', 'display_order', 'created_at')
+    list_editable = ('is_published', 'display_order')
+    search_fields = ('title', 'caption')

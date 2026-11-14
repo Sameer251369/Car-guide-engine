@@ -141,3 +141,20 @@ class VehicleImage(models.Model):
 
     def __str__(self):
         return f"Image for {self.vehicle.name}"
+
+class Reel(models.Model):
+    title = models.CharField(max_length=160)
+    caption = models.CharField(max_length=280, blank=True)
+    video = models.FileField(upload_to='reels/videos/', blank=True, null=True)
+    video_url = models.URLField(max_length=1000, blank=True, help_text='Optional hosted reel URL when no file is uploaded.')
+    cover = models.ImageField(upload_to='reels/covers/', blank=True, null=True)
+    is_published = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['display_order', '-created_at']
+
+    def __str__(self):
+        return self.title
+

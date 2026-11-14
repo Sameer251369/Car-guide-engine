@@ -13,6 +13,7 @@ urlpatterns = [
     path('api/v1/calculator/', include('calculator.urls')),
     path('api/v1/admin/leads/', include('leads.urls')),
     path('api/v1/admin/vehicles/', include('portfolio.urls_admin_vehicles')),
+    path('api/v1/reels/', include('portfolio.urls_reels')),
 ]
 
 urlpatterns += [

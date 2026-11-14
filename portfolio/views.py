@@ -6,7 +6,7 @@ from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db.models import Count, Q
-from .models import Brand, Vehicle
+from .models import Brand, Vehicle, Reel
 from .serializers import (
     BrandSerializer,
     VehicleListSerializer,
@@ -14,6 +14,7 @@ from .serializers import (
     VehicleAdminWorklistSerializer,
     VehicleAdminCreateSerializer,
     VehicleAdminUpdateSerializer,
+    ReelSerializer,
 )
 
 
@@ -191,4 +192,21 @@ class AdminVehicleWorklistViewSet(viewsets.ModelViewSet):
             'count': queryset.count(),
             'results': serializer.data,
         })
+
+
+class ReelViewSet(viewsets.ModelViewSet):
+    serializer_class = ReelSerializer
+    parser_classes = [JSONParser, FormParser, MultiPartParser]
+    queryset = Reel.objects.all()
+
+    def get_queryset(self):
+        qs = Reel.objects.all()
+        if not (self.request.user and self.request.user.is_staff):
+            qs = qs.filter(is_published=True)
+        return qs
+
+    def get_permissions(self):
+        if self.action == 'list':
+            return []
+        return [IsAuthenticated(), IsAdminUser()]
 

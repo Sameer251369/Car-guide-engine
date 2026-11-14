@@ -2,7 +2,37 @@ from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
 from rest_framework import serializers
-from .models import Brand, Vehicle, VehicleVariant, VehicleImage
+from .models import Brand, Vehicle, VehicleVariant, VehicleImage, Reel
+
+
+class ReelSerializer(serializers.ModelSerializer):
+    video = serializers.SerializerMethodField()
+    cover = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Reel
+        fields = ['id', 'title', 'caption', 'video', 'video_url', 'cover', 'is_published', 'display_order', 'created_at']
+        read_only_fields = ['id', 'created_at']
+
+    def get_video(self, obj):
+        return self._field_url(obj.video)
+
+    def get_cover(self, obj):
+        return self._field_url(obj.cover)
+
+    def _field_url(self, field):
+        if not field:
+            return None
+        url = field.url
+        request = self.context.get('request')
+        return request.build_absolute_uri(url) if request and url.startswith('/') else url
+
+    def validate(self, attrs):
+        video = attrs.get('video', getattr(self.instance, 'video', None))
+        video_url = attrs.get('video_url', getattr(self.instance, 'video_url', ''))
+        if not video and not video_url:
+            raise serializers.ValidationError({'video': 'Upload a video or provide a hosted video URL.'})
+        return attrs
 
 class BrandSerializer(serializers.ModelSerializer):
     vehicle_count = serializers.IntegerField(source='vehicles.count', read_only=True)
