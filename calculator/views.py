@@ -8,7 +8,7 @@ from portfolio.models import Vehicle, VehicleVariant
 from leads.models import Lead
 from .models import State
 from .serializers import StateSerializer, EstimateRequestSerializer, LeadCaptureRequestSerializer
-from .services import calculate_on_road_price
+from .services import calculate_on_road_price, CalculatorConfigurationError
 
 class EstimateRateThrottle(AnonRateThrottle):
     scope = 'estimate'
@@ -67,16 +67,19 @@ def calculate_estimate(request):
     custom_ex_showroom = data.get('custom_ex_showroom')
     fuel_type = data.get('fuel_type') or (variant.fuel_type if variant and variant.fuel_type else vehicle.fuel_type)
 
-    breakdown = calculate_on_road_price(
-        vehicle=vehicle,
-        state=state,
-        fuel_type=fuel_type,
-        ownership_type=data.get('ownership_type', 'individual'),
-        variant=variant,
-        variant_tier=variant_tier,
-        custom_ex_showroom=custom_ex_showroom,
-        is_financed=data.get('is_financed', False),
-    )
+    try:
+        breakdown = calculate_on_road_price(
+            vehicle=vehicle,
+            state=state,
+            fuel_type=fuel_type,
+            ownership_type=data.get('ownership_type', 'individual'),
+            variant=variant,
+            variant_tier=variant_tier,
+            custom_ex_showroom=custom_ex_showroom,
+            is_financed=data.get('is_financed', False),
+        )
+    except CalculatorConfigurationError as exc:
+        return Response({'error': str(exc), 'configuration_error': True}, status=status.HTTP_409_CONFLICT)
 
     return Response(_build_estimate_response(vehicle, state, breakdown, variant, variant_tier))
 
@@ -107,16 +110,19 @@ def capture_lead_and_estimate(request):
     custom_ex_showroom = data.get('custom_ex_showroom')
     fuel_type = data.get('fuel_type') or (variant.fuel_type if variant and variant.fuel_type else vehicle.fuel_type)
 
-    breakdown = calculate_on_road_price(
-        vehicle=vehicle,
-        state=state,
-        fuel_type=fuel_type,
-        ownership_type=data.get('ownership_type', 'individual'),
-        variant=variant,
-        variant_tier=variant_tier,
-        custom_ex_showroom=custom_ex_showroom,
-        is_financed=data.get('is_financed', False),
-    )
+    try:
+        breakdown = calculate_on_road_price(
+            vehicle=vehicle,
+            state=state,
+            fuel_type=fuel_type,
+            ownership_type=data.get('ownership_type', 'individual'),
+            variant=variant,
+            variant_tier=variant_tier,
+            custom_ex_showroom=custom_ex_showroom,
+            is_financed=data.get('is_financed', False),
+        )
+    except CalculatorConfigurationError as exc:
+        return Response({'error': str(exc), 'configuration_error': True}, status=status.HTTP_409_CONFLICT)
 
     base_price = breakdown.get('ex_showroom_price') or Decimal('0.00')
     total_on_road = breakdown.get('total_on_road_price') or Decimal('0.00')

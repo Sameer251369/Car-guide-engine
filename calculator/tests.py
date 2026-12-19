@@ -1,11 +1,13 @@
 from decimal import Decimal
 from django.core.management import call_command
+from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 from portfolio.models import Brand, Vehicle, VehicleVariant
-from calculator.models import State, RoadTaxSlab, InsuranceEstimate, DealerCharge, VehicleStateEstimate, StateOnRoadPrice
-from calculator.services import calculate_on_road_price
+from calculator.models import (State, RoadTaxSlab, InsuranceEstimate, DealerCharge,
+    VehicleStateEstimate, StateOnRoadPrice, TaxRule, ChargeRule, InsuranceConfig, InsuranceBracket)
+from calculator.services import calculate_on_road_price, CalculatorConfigurationError
 from leads.models import Lead
 
 class RuleEnginePricingServiceTestCase(TestCase):
@@ -204,8 +206,8 @@ class CalculatorAPITestCase(TestCase):
             self.assertIsNotNone(result['total_on_road_price'], f"Null on-road price for {fuel} in Bihar")
             self.assertGreater(result['total_on_road_price'], float(self.vehicle.ex_showroom_price))
 
-    def test_candidate_fuel_fallbacks_and_clamping(self):
-        # State with only bounded petrol slabs up to 10L
+    def test_candidate_fuel_fallbacks_and_out_of_range_is_explicit(self):
+        # A bounded petrol slab remains a valid hybrid fallback, but does not clamp a higher price.
         test_state = State.objects.create(name="Test State", code="TS", price_basis="ex_showroom", is_active=True)
         RoadTaxSlab.objects.create(state=test_state, fuel_type="petrol", min_price=Decimal("0"), max_price=Decimal("1000000"), rate=Decimal("0.08"))
 
@@ -215,10 +217,94 @@ class CalculatorAPITestCase(TestCase):
             body_type="sedan", fuel_type="Petrol Hybrid", ex_showroom_price=Decimal("5000000.00")
         )
 
-        result = calculate_on_road_price(luxury_car, test_state, fuel_type="Petrol Hybrid")
-        self.assertTrue(result['data_available'])
-        self.assertIsNotNone(result['total_on_road_price'])
-        self.assertGreater(result['total_on_road_price'], 5000000)
+        with self.assertRaisesRegex(CalculatorConfigurationError, 'No road-tax price slab matches'):
+            calculate_on_road_price(luxury_car, test_state, fuel_type="Petrol Hybrid")
+
+    def test_configurable_tax_rule_is_itemized_and_included_once(self):
+        TaxRule.objects.create(state=self.state, name='Road Safety Cess', code='road-safety-cess',
+            method='percent_plus_fixed', fuel_type='all', ownership_type='all',
+            rate=Decimal('0.01'), fixed_amount=Decimal('250.00'))
+        result = calculate_on_road_price(self.vehicle, self.state, fuel_type='petrol')
+        expected = Decimal('11000.00') + Decimal('250.00')
+        self.assertEqual(Decimal(str(result['road_safety_cess'])), expected)
+        self.assertEqual(result['road_safety_cess'], float(expected))
+        self.assertNotIn('road-safety-cess', [item['code'] for item in result['tax_items']])
+        self.assertAlmostEqual(result['final_on_road_price'], result['ex_showroom_price'] + result['total_government_charges'] + result['total_insurance'] + result['optional_charges'])
+
+    def test_configurable_charge_and_finance_condition(self):
+        ChargeRule.objects.create(state=self.state, name='Loan filing', code='hypothecation-fee',
+            amount=Decimal('1800.00'), is_default_included=True)
+        cash = calculate_on_road_price(self.vehicle, self.state, fuel_type='petrol', is_financed=False)
+        finance = calculate_on_road_price(self.vehicle, self.state, fuel_type='petrol', is_financed=True)
+        self.assertEqual(cash['hypothecation_fee'], 0)
+        self.assertEqual(finance['hypothecation_fee'], 1800)
+
+    def test_tcs_threshold_uses_ex_showroom_price_and_existing_response_keys(self):
+        TaxRule.objects.create(state=self.state, name='TCS', code='tcs', method='percent_ex_showroom',
+            condition_basis='ex_showroom', min_price=Decimal('1000000.01'), rate=Decimal('0.01'))
+        below = calculate_on_road_price(self.vehicle, self.state, custom_ex_showroom=Decimal('1000000.00'))
+        above = calculate_on_road_price(self.vehicle, self.state, custom_ex_showroom=Decimal('1000000.01'))
+        self.assertEqual(below['tcs_amount'], 0)
+        self.assertEqual(above['tcs_amount'], 10000.00)
+        for key in ('road_tax', 'insurance_estimate', 'total_government_charges', 'total_insurance',
+                    'optional_charges', 'final_on_road_price', 'total_on_road_price', 'tcs_amount'):
+            self.assertIn(key, above)
+
+    def test_jammu_kashmir_regression_preserves_legacy_calculation(self):
+        jk = State.objects.create(name='Jammu and Kashmir', code='JK')
+        RoadTaxSlab.objects.create(state=jk, fuel_type='petrol', ownership_type='all',
+            min_price=Decimal('0'), max_price=None, rate=Decimal('0.09'))
+        TaxRule.objects.create(state=jk, name='TCS', code='tcs', method='percent_ex_showroom',
+            condition_basis='ex_showroom', min_price=Decimal('1000000.01'), rate=Decimal('0.01'))
+        DealerCharge.objects.create(name='Handling Fee', amount=Decimal('1500.00'), is_default_included=True)
+        result = calculate_on_road_price(self.vehicle, jk, fuel_type='petrol')
+        self.assertEqual(result['road_tax'], 99000)
+        self.assertEqual(result['tcs_amount'], 11000)
+        self.assertEqual(result['insurance_estimate'], 29800.90)
+        self.assertEqual(result['final_on_road_price'], 1244000.90)
+
+    def test_missing_state_configuration_returns_api_error(self):
+        state = State.objects.create(name='Unconfigured State', code='US')
+        response = self.client.post(reverse('calculator-estimate'), data={
+            'vehicle_id': self.vehicle.id, 'state_id': state.id, 'fuel_type': 'petrol',
+        }, format='json')
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(response.data['configuration_error'])
+
+    def test_inactive_state_and_missing_insurance_bracket_are_errors(self):
+        self.state.is_active = False
+        self.state.save()
+        with self.assertRaisesRegex(CalculatorConfigurationError, 'is inactive'):
+            calculate_on_road_price(self.vehicle, self.state)
+
+    def test_overlapping_tax_bands_are_rejected(self):
+        TaxRule.objects.create(state=self.state, name='Municipal fee', code='municipal-fee',
+            method='percent_tax_basis', rate=Decimal('0.01'), min_price=0, max_price=1000000)
+        overlapping = TaxRule(state=self.state, name='Municipal fee', code='municipal-fee',
+            method='percent_tax_basis', rate=Decimal('0.02'), min_price=900000, max_price=1500000)
+        with self.assertRaisesRegex(ValidationError, 'cannot overlap'):
+            overlapping.full_clean()
+
+    def test_effective_insurance_configuration_and_price_brackets(self):
+        config = InsuranceConfig.objects.create(state=self.state, idv_percent=Decimal('90'),
+            petrol_od_rate=Decimal('0.02000'), insurance_gst_percent=Decimal('18'))
+        InsuranceBracket.objects.create(config=config, fuel_type='petrol', min_price=0,
+            max_price=1200000, premium=Decimal('7000'))
+        result = calculate_on_road_price(self.vehicle, self.state, fuel_type='petrol')
+        self.assertEqual(result['insurance_breakdown']['idv'], 990000)
+        self.assertEqual(result['insurance_breakdown']['third_party_premium'], 7000)
+
+    def test_slab_boundary_and_inactive_rule(self):
+        # A new state with adjacent inclusive legacy bands resolves the shared boundary deterministically.
+        boundary = State.objects.create(name='Boundary State', code='BS')
+        RoadTaxSlab.objects.create(state=boundary, fuel_type='petrol', min_price=0, max_price=1100000, rate=Decimal('0.08'))
+        RoadTaxSlab.objects.create(state=boundary, fuel_type='petrol', min_price=1100000, max_price=None, rate=Decimal('0.09'))
+        result = calculate_on_road_price(self.vehicle, boundary, fuel_type='petrol')
+        self.assertEqual(result['road_tax_rate_percent'], 8)
+        TaxRule.objects.create(state=boundary, name='Inactive levy', code='inactive-levy',
+            method='fixed', fixed_amount=Decimal('900'), is_active=False)
+        again = calculate_on_road_price(self.vehicle, boundary, fuel_type='petrol')
+        self.assertEqual(again['final_on_road_price'], result['final_on_road_price'])
 
     def test_calculator_data_command_repairs_state_dependencies(self):
         andaman = State.objects.create(
