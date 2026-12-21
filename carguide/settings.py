@@ -30,6 +30,7 @@ DEBUG = os.environ.get(
     'DEBUG', 'False' if IS_PRODUCTION else 'True'
 ).lower() == 'true'
 
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 10000   
 ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get(
