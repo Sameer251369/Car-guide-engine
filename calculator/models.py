@@ -279,16 +279,25 @@ class ChargeRule(models.Model):
 
 
 class InsuranceConfig(models.Model):
+    ZONE_CHOICES = [
+        ('A', 'Zone A (Metro)'),
+        ('B', 'Zone B (Rest of India)'),
+    ]
+
     state = models.ForeignKey(State, on_delete=models.CASCADE, null=True, blank=True, related_name='insurance_configs')
+    zone = models.CharField(max_length=10, choices=ZONE_CHOICES, default='B', help_text='Indian Motor Tariff registration zone')
     idv_percent = models.DecimalField(max_digits=6, decimal_places=3, default=95)
-    petrol_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.01500')
-    diesel_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.01800')
-    electric_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.01200')
+    petrol_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.03191')
+    diesel_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.03191')
+    cng_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.03191')
+    hybrid_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.03191')
+    electric_od_rate = models.DecimalField(max_digits=7, decimal_places=5, default='0.02712')
+    cng_tp_kit_3yr = models.DecimalField(max_digits=10, decimal_places=2, default='180.00', help_text='3-year bi-fuel CNG TP kit endorsement (₹60/yr × 3)')
     insurance_gst_percent = models.DecimalField(max_digits=6, decimal_places=3, default=18)
     is_active = models.BooleanField(default=True)
     effective_from = models.DateField(default='2026-01-01')
     effective_to = models.DateField(null=True, blank=True)
-    source_reference = models.CharField(max_length=300, blank=True, default='Existing calculator defaults; verify against current insurer/IRDAI schedule')
+    source_reference = models.CharField(max_length=300, blank=True, default='IRDAI Motor TP Tariff & IMT OD Benchmark (Zone A/B, <5 yrs)')
     notes = models.TextField(blank=True, default='')
 
     class Meta:
@@ -296,30 +305,54 @@ class InsuranceConfig(models.Model):
         verbose_name_plural = 'Insurance Rules'
 
     def __str__(self):
-        return f'Insurance · {self.state.code if self.state_id else "National default"}'
+        return f'Insurance · {self.state.code if self.state_id else "National default"} (Zone {self.zone})'
 
 
 class InsuranceBracket(models.Model):
     FUEL_CHOICES = [('all', 'All combustion fuels'), ('petrol', 'Petrol'), ('diesel', 'Diesel'), ('cng', 'CNG'), ('hybrid', 'Hybrid'), ('electric', 'Electric / EV')]
+    BASIS_CHOICES = [
+        ('cc', 'Engine Capacity (cc)'),
+        ('kw', 'EV Motor Power (kW)'),
+        ('price', 'Ex-Showroom Price (INR)'),
+    ]
     config = models.ForeignKey(InsuranceConfig, on_delete=models.CASCADE, related_name='third_party_brackets')
     fuel_type = models.CharField(max_length=20, choices=FUEL_CHOICES, default='all')
+    basis = models.CharField(max_length=12, choices=BASIS_CHOICES, default='price')
+    min_capacity = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, help_text='Minimum cc (ICE) or kW (EV)')
+    max_capacity = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, help_text='Maximum cc (ICE) or kW (EV); blank = no upper bound')
     min_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     max_price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
-    premium = models.DecimalField(max_digits=12, decimal_places=2)
+    premium = models.DecimalField(max_digits=12, decimal_places=2, help_text='3-year statutory TP premium (INR, excl. GST)')
+    od_rate = models.DecimalField(max_digits=7, decimal_places=5, null=True, blank=True, help_text='IMT 1-Yr OD rate decimal for this slab (e.g. 0.03283 = 3.283%)')
+    label = models.CharField(max_length=120, blank=True, default='', help_text='Human-readable slab label e.g. 1,001 – 1,500 cc')
 
     class Meta:
-        ordering = ('config', 'fuel_type', 'min_price')
+        ordering = ('config', 'fuel_type', 'basis', 'min_capacity', 'min_price')
 
     def clean(self):
         from django.core.exceptions import ValidationError
-        if self.max_price is not None and self.max_price < self.min_price:
-            raise ValidationError({'max_price': 'Maximum price must be greater than or equal to minimum price.'})
+        if self.basis == 'price':
+            if self.max_price is not None and self.max_price < self.min_price:
+                raise ValidationError({'max_price': 'Maximum price must be greater than or equal to minimum price.'})
+        else:
+            if self.min_capacity is None:
+                raise ValidationError({'min_capacity': 'Minimum capacity is required for cc/kW brackets.'})
+            if self.max_capacity is not None and self.max_capacity < self.min_capacity:
+                raise ValidationError({'max_capacity': 'Maximum capacity must be greater than or equal to minimum capacity.'})
         if self.premium < 0:
             raise ValidationError({'premium': 'Premium cannot be negative.'})
-        qs = InsuranceBracket.objects.filter(config=self.config, fuel_type=self.fuel_type).exclude(pk=self.pk)
+        qs = InsuranceBracket.objects.filter(config=self.config, fuel_type=self.fuel_type, basis=self.basis).exclude(pk=self.pk)
         for other in qs:
-            if (self.max_price is None or other.min_price < self.max_price) and (other.max_price is None or self.min_price < other.max_price):
-                raise ValidationError('Insurance brackets for the same fuel cannot overlap.')
+            if self.basis == 'price':
+                if (self.max_price is None or other.min_price < self.max_price) and (other.max_price is None or self.min_price < other.max_price):
+                    raise ValidationError('Insurance brackets for the same fuel cannot overlap.')
+            else:
+                if other.min_capacity is not None and (self.max_capacity is None or other.min_capacity < self.max_capacity) and (other.max_capacity is None or self.min_capacity < other.max_capacity):
+                    raise ValidationError('Insurance brackets for the same fuel and capacity basis cannot overlap.')
 
     def __str__(self):
+        if self.basis in ('cc', 'kw'):
+            unit = 'cc' if self.basis == 'cc' else 'kW'
+            high = f'{self.max_capacity}{unit}' if self.max_capacity is not None else 'Above'
+            return f'{self.fuel_type} ({self.min_capacity}{unit} - {high}): ₹{self.premium}'
         return f'{self.fuel_type}: ₹{self.premium} from ₹{self.min_price}'

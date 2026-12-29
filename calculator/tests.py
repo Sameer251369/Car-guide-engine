@@ -169,7 +169,7 @@ class CalculatorAPITestCase(TestCase):
 
         self.assertEqual(ev_slab.rate, Decimal('0.0600'))
 
-    def test_calculator_seed_preserves_rates_and_repairs_zero_rates(self):
+    def test_calculator_seed_preserves_nonzero_and_zero_ev_rates(self):
         call_command('seed_calculator_data', verbosity=0)
 
         ev_slab = RoadTaxSlab.objects.get(
@@ -187,7 +187,59 @@ class CalculatorAPITestCase(TestCase):
         ev_slab.save(update_fields=['rate'])
         call_command('seed_calculator_data', verbosity=0)
         ev_slab.refresh_from_db()
-        self.assertEqual(ev_slab.rate, Decimal('0.1100'))
+        self.assertEqual(ev_slab.rate, Decimal('0.0000'))
+
+    def test_all_four_fuels_nonzero_and_zero_survive_startup_commands(self):
+        from django.core.management.base import CommandError
+
+        # First seed creates default slabs for Maharashtra
+        call_command('seed_calculator_data', verbosity=0)
+
+        # Case 1: Admin edits Petrol, Diesel, Electric, CNG to custom non-zero values
+        custom_nonzero = {
+            'petrol': Decimal('0.1450'),
+            'diesel': Decimal('0.1650'),
+            'electric': Decimal('0.0450'),
+            'cng': Decimal('0.0950'),
+        }
+        edited_ids = {}
+        for fuel, rate in custom_nonzero.items():
+            slab = RoadTaxSlab.objects.filter(state=self.state, fuel_type=fuel, ownership_type='all').first()
+            if not slab:
+                slab = RoadTaxSlab.objects.create(
+                    state=self.state, fuel_type=fuel, ownership_type='all',
+                    min_price=Decimal('0'), max_price=None, rate=rate,
+                )
+            else:
+                slab.rate = rate
+                slab.save(update_fields=['rate'])
+            edited_ids[fuel] = slab.pk
+
+        call_command('seed_calculator_data', verbosity=0)
+        call_command('seed_vehicle_variants', verbosity=0)
+
+        for fuel, expected_rate in custom_nonzero.items():
+            slab = RoadTaxSlab.objects.get(pk=edited_ids[fuel])
+            self.assertEqual(slab.rate, expected_rate, f'{fuel} non-zero rate was overwritten')
+
+        # Case 2: Admin sets Petrol, Diesel, Electric, CNG to 0.0000 (exemptions)
+        for fuel, pk in edited_ids.items():
+            RoadTaxSlab.objects.filter(pk=pk).update(rate=Decimal('0.0000'))
+
+        call_command('seed_calculator_data', verbosity=0)
+        call_command('seed_vehicle_variants', verbosity=0)
+
+        for fuel, pk in edited_ids.items():
+            slab = RoadTaxSlab.objects.get(pk=pk)
+            self.assertEqual(slab.rate, Decimal('0.0000'), f'{fuel} 0% exemption was overwritten')
+
+        # Verify fix_zero_taxes refuses to run without --force
+        with self.assertRaises(CommandError):
+            call_command('fix_zero_taxes', verbosity=0)
+
+        # Verify /api/fix-taxes/ endpoint is completely removed (404)
+        response = self.client.get('/api/fix-taxes/')
+        self.assertEqual(response.status_code, 404)
 
     def test_bihar_on_road_price_all_fuels(self):
         bihar = State.objects.create(name="Bihar", code="BR", price_basis="ex_showroom", is_active=True)
@@ -260,8 +312,63 @@ class CalculatorAPITestCase(TestCase):
         result = calculate_on_road_price(self.vehicle, jk, fuel_type='petrol')
         self.assertEqual(result['road_tax'], 99000)
         self.assertEqual(result['tcs_amount'], 11000)
-        self.assertEqual(result['insurance_estimate'], 29800.90)
-        self.assertEqual(result['final_on_road_price'], 1244000.90)
+        # 95% IDV (10,45,000) * 3.191% Zone B OD (33,345.95) + 10,640 3-Yr TP + 18% GST (7,917.47) = 51,903.42
+        self.assertEqual(result['insurance_estimate'], 51903.42)
+        self.assertEqual(result['final_on_road_price'], 1266103.42)
+
+    def test_irdai_cc_kw_cng_and_zone_insurance_calculation(self):
+        dl = State.objects.create(name='Delhi', code='DL')
+        RoadTaxSlab.objects.create(state=dl, fuel_type='petrol', ownership_type='all',
+            min_price=Decimal('0'), max_price=None, rate=Decimal('0.08'))
+        RoadTaxSlab.objects.create(state=dl, fuel_type='cng', ownership_type='all',
+            min_price=Decimal('0'), max_price=None, rate=Decimal('0.08'))
+        RoadTaxSlab.objects.create(state=dl, fuel_type='electric', ownership_type='all',
+            min_price=Decimal('0'), max_price=None, rate=Decimal('0.00'))
+
+        # Small 1.0L petrol car (<= 1,000 cc) -> 3-Yr TP ₹6,521
+        small = Vehicle.objects.create(
+            brand=self.brand, name='Alto K10', slug='hyundai-alto-k10',
+            body_type='hatchback', fuel_type='Petrol', ex_showroom_price=Decimal('500000.00'),
+            key_specs={'engine': '1.0L K10C DualJet Petrol Engine'},
+        )
+        res_small = calculate_on_road_price(small, self.state, fuel_type='Petrol')
+        self.assertEqual(res_small['insurance_breakdown']['basis'], 'cc')
+        self.assertEqual(res_small['insurance_breakdown']['capacity_value'], 1000.0)
+        self.assertEqual(res_small['insurance_breakdown']['third_party_premium'], 6521.0)
+        self.assertEqual(res_small['insurance_breakdown']['zone'], 'B')
+
+        # 1.2L CNG car -> 3-Yr TP ₹10,640 + ₹180 CNG kit TP
+        cng_car = Vehicle.objects.create(
+            brand=self.brand, name='i10 CNG', slug='hyundai-i10-cng',
+            body_type='hatchback', fuel_type='Petrol/CNG', ex_showroom_price=Decimal('800000.00'),
+            key_specs={'engine': '1.2L Bi-Fuel iCNG Engine'},
+        )
+        res_cng = calculate_on_road_price(cng_car, dl, fuel_type='Petrol/CNG')
+        self.assertEqual(res_cng['insurance_breakdown']['third_party_premium'], 10640.0)
+        self.assertEqual(res_cng['insurance_breakdown']['cng_kit_tp_premium'], 180.0)
+        self.assertEqual(res_cng['insurance_breakdown']['od_rate_percent'], 3.191)
+
+        # EV (143 bhp ≈ 106.6 kW > 65 kW) -> 3-Yr TP ₹20,907, EV OD 2.842% (Zone B)
+        ev_car = Vehicle.objects.create(
+            brand=self.brand, name='Kona EV', slug='hyundai-kona-ev',
+            body_type='suv', fuel_type='Electric', ex_showroom_price=Decimal('1500000.00'),
+            key_specs={'engine': '40.5 kWh Permanent Magnet Synchronous Motor', 'power': '143 bhp'},
+        )
+        res_ev = calculate_on_road_price(ev_car, dl, fuel_type='Electric')
+        self.assertEqual(res_ev['insurance_breakdown']['basis'], 'kw')
+        self.assertEqual(res_ev['insurance_breakdown']['third_party_premium'], 20907.0)
+        self.assertEqual(res_ev['insurance_breakdown']['od_rate_percent'], 2.842)
+        self.assertGreater(res_ev['insurance_breakdown']['insurance_gst'], 0)
+
+        # Verify Zone A config gives a higher OD rate than Zone B for the same car
+        zone_a = InsuranceConfig.objects.create(state=dl, zone='A', idv_percent=Decimal('95'),
+            petrol_od_rate=Decimal('0.03283'), insurance_gst_percent=Decimal('18'))
+        InsuranceBracket.objects.create(config=zone_a, fuel_type='all', basis='cc',
+            min_capacity=Decimal('1000.01'), max_capacity=Decimal('1500'),
+            premium=Decimal('10640.00'), od_rate=Decimal('0.03283'), label='1,001 – 1,500 cc')
+        res_zone_a = calculate_on_road_price(cng_car, dl, fuel_type='Petrol')
+        self.assertEqual(res_zone_a['insurance_breakdown']['zone'], 'A')
+        self.assertEqual(res_zone_a['insurance_breakdown']['od_rate_percent'], 3.283)
 
     def test_missing_state_configuration_returns_api_error(self):
         state = State.objects.create(name='Unconfigured State', code='US')

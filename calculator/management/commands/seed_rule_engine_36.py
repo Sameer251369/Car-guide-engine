@@ -55,9 +55,20 @@ RULE_ENGINE_DATA = {
 }
 
 class Command(BaseCommand):
-    help = "Idempotently seed rule-engine tax slabs with ownership types and notification metadata for 36 States/UTs."
+    help = (
+        "Idempotently seed missing rule-engine tax slabs for 36 States/UTs. "
+        "Existing RoadTaxSlab rows are preserved unless --force is passed."
+    )
+
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="Explicitly overwrite existing RoadTaxSlab rows with seeded defaults.",
+        )
 
     def handle(self, *args, **options):
+        force = bool(options.get("force"))
         self.stdout.write(self.style.NOTICE("Seeding Rule Engine Tax Slabs for 36 States and UTs..."))
 
         total_created = 0
@@ -103,7 +114,7 @@ class Command(BaseCommand):
 
                     if created:
                         total_created += 1
-                    else:
+                    elif force:
                         slab_obj.rate = rate_dec
                         slab_obj.company_surcharge_rate = comp_dec
                         slab_obj.cess_rate = cess_dec

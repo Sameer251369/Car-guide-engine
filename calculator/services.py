@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from .models import (State, RoadTaxSlab, InsuranceEstimate, DealerCharge, VehicleStateEstimate,
@@ -30,12 +31,60 @@ def _get_base_ex_showroom(vehicle, variant=None, variant_tier='start'):
     return Decimal(str(vehicle.ex_showroom_price or 0))
 
 
-def _calculate_irdai_insurance(base_price, fuel_type='petrol', state=None):
+def _extract_engine_cc_or_kw(vehicle=None, variant=None, fuel_key='petrol'):
     """
-    IRDAI Compliant Insurance Calculation:
-    - Insured Declared Value (IDV) = 95% of Ex-Showroom price for brand new vehicle.
-    - Statutory 3-Year Third-Party (TP) Premium (IRDAI notification rate brackets).
-    - 1-Year Own Damage (OD) Premium calculated off IDV.
+    Extract engine capacity (cc) for ICE/CNG/Hybrid or motor power (kW) for EVs
+    from vehicle.key_specs (or variant name). Returns (value: Decimal|None, unit: 'cc'|'kw').
+    """
+    texts = []
+    if variant and getattr(variant, 'variant_name', None):
+        texts.append(str(variant.variant_name))
+    specs = getattr(vehicle, 'key_specs', None) or {}
+    if isinstance(specs, dict):
+        if fuel_key == 'electric':
+            for k in ('power', 'motor', 'engine'):
+                if specs.get(k):
+                    texts.append(str(specs[k]))
+        else:
+            for k in ('engine', 'displacement', 'cc', 'power'):
+                if specs.get(k):
+                    texts.append(str(specs[k]))
+    if vehicle and getattr(vehicle, 'name', None):
+        texts.append(str(vehicle.name))
+
+    if fuel_key == 'electric':
+        for text in texts:
+            # Explicit motor power in kW (avoid matching battery capacity 'kWh')
+            m_kw = re.search(r'(\d+(?:\.\d+)?)\s*kw(?!h)\b', text, re.IGNORECASE)
+            if m_kw:
+                return Decimal(m_kw.group(1)), 'kw'
+        for text in texts:
+            # Convert bhp / hp / ps to kW (1 bhp = 0.7457 kW)
+            m_bhp = re.search(r'(\d+(?:\.\d+)?)\s*\+?\s*(?:bhp|hp|ps)\b', text, re.IGNORECASE)
+            if m_bhp:
+                return (Decimal(m_bhp.group(1)) * Decimal('0.7457')).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP), 'kw'
+        return None, 'kw'
+
+    for text in texts:
+        m_cc = re.search(r'(\d{3,4})\s*cc\b', text, re.IGNORECASE)
+        if m_cc:
+            return Decimal(m_cc.group(1)), 'cc'
+    for text in texts:
+        m_l = re.search(r'(\d(?:\.\d)?)\s*L\b', text, re.IGNORECASE)
+        if m_l:
+            return (Decimal(m_l.group(1)) * Decimal('1000')).quantize(Decimal('1'), rounding=ROUND_HALF_UP), 'cc'
+    return None, 'cc'
+
+
+def _calculate_irdai_insurance(base_price, fuel_type='petrol', state=None, vehicle=None, variant=None):
+    """
+    IRDAI Compliant Comprehensive Insurance Calculation (1-Yr OD + 3-Yr TP):
+    - Insured Declared Value (IDV) = idv_percent% (default 95%) of Ex-Showroom price.
+    - Statutory 3-Year Third-Party (TP) Premium matched by Engine CC (ICE) or Motor Power kW (EV),
+      falling back to ex-showroom price brackets if capacity specs are unavailable.
+    - 1-Year Own Damage (OD) Premium calculated off IDV using IMT Zone A / Zone B tariff rates.
+    - Statutory 3-Year bi-fuel CNG TP kit endorsement (₹60/yr × 3 = ₹180) when applicable.
+    - GST (18%) applied on OD + TP (+ CNG kit TP).
     """
     base = Decimal(str(base_price))
     fuel_lower = str(fuel_type or '').lower()
@@ -45,24 +94,52 @@ def _calculate_irdai_insurance(base_price, fuel_type='petrol', state=None):
     if not config:
         config = InsuranceConfig.objects.filter(is_active=True, state__isnull=True,
             effective_from__lte=today).filter(models_q_effective(today)).order_by('-effective_from').first()
-    if config:
-        idv = _money(base * config.idv_percent / Decimal('100'))
-        fuel_key = 'electric' if 'electric' in fuel_lower or fuel_lower == 'ev' else ('diesel' if 'diesel' in fuel_lower else ('hybrid' if 'hybrid' in fuel_lower else ('cng' if 'cng' in fuel_lower else 'petrol')))
-        od_rate = getattr(config, f'{fuel_key}_od_rate', None) or (config.diesel_od_rate if fuel_key == 'diesel' else config.electric_od_rate if fuel_key == 'electric' else config.petrol_od_rate)
-        bracket = _matching_insurance_bracket(config, fuel_key, base)
-        tp_premium = bracket.premium
-        od_premium = _money(idv * od_rate)
-        gst_rate = config.insurance_gst_percent / Decimal('100')
-    else:
+    if not config:
         raise CalculatorConfigurationError('No active insurance configuration applies on this date.')
-    subtotal = od_premium + tp_premium
+
+    idv = _money(base * config.idv_percent / Decimal('100'))
+    is_ev = 'electric' in fuel_lower or fuel_lower == 'ev'
+    has_cng = 'cng' in fuel_lower
+    fuel_key = (
+        'electric' if is_ev
+        else ('diesel' if 'diesel' in fuel_lower
+        else ('hybrid' if 'hybrid' in fuel_lower
+        else ('cng' if has_cng else 'petrol')))
+    )
+
+    capacity_value, capacity_unit = _extract_engine_cc_or_kw(vehicle=vehicle, variant=variant, fuel_key=fuel_key)
+    bracket = _matching_insurance_bracket(config, fuel_key, base, capacity_value=capacity_value, capacity_unit=capacity_unit)
+
+    od_rate = bracket.od_rate if bracket.od_rate is not None else (
+        getattr(config, f'{fuel_key}_od_rate', None) or config.petrol_od_rate
+    )
+    tp_premium = _money(bracket.premium)
+    cng_kit_tp = _money(config.cng_tp_kit_3yr) if has_cng else Decimal('0.00')
+    od_premium = _money(idv * od_rate)
+    gst_rate = config.insurance_gst_percent / Decimal('100')
+
+    subtotal = od_premium + tp_premium + cng_kit_tp
     gst = _money(subtotal * gst_rate)
     total_insurance = subtotal + gst
 
+    zone = getattr(config, 'zone', 'B') or 'B'
+    zone_label = 'Zone A (Metro)' if zone == 'A' else 'Zone B (Rest of India)'
+
     return {
         'idv': float(idv),
+        'idv_percent': float(config.idv_percent),
+        'zone': zone,
+        'zone_label': zone_label,
+        'fuel_type': fuel_key,
+        'basis': bracket.basis,
+        'capacity_value': float(capacity_value) if capacity_value is not None else None,
+        'slab_label': bracket.label or str(bracket),
+        'od_rate_percent': float((od_rate * Decimal('100')).quantize(Decimal('0.001'))),
         'third_party_premium': float(tp_premium),
+        'cng_kit_tp_premium': float(cng_kit_tp),
         'own_damage_premium': float(od_premium),
+        'subtotal_before_gst': float(subtotal),
+        'gst_percent': float(config.insurance_gst_percent),
         'insurance_gst': float(gst),
         'total_insurance': float(total_insurance),
         'configuration_id': config.pk,
@@ -76,10 +153,29 @@ def models_q_effective(today):
     return Q(effective_to__isnull=True) | Q(effective_to__gte=today)
 
 
-def _matching_insurance_bracket(config, fuel, price):
-    candidates = list(config.third_party_brackets.filter(fuel_type__in=[fuel, 'all']).order_by('fuel_type', 'min_price'))
+def _matching_insurance_bracket(config, fuel, price, capacity_value=None, capacity_unit='cc'):
+    candidates = list(config.third_party_brackets.filter(fuel_type__in=[fuel, 'all']).order_by('fuel_type', 'min_capacity', 'min_price'))
+
+    # 1. Prefer capacity-based IRDAI brackets (cc for ICE, kW for EV) when capacity is known.
+    if capacity_value is not None:
+        for preferred in (fuel, 'all'):
+            cap_rows = [b for b in candidates if b.fuel_type == preferred and b.basis == capacity_unit]
+            if not cap_rows:
+                continue
+            matches = [
+                b for b in cap_rows
+                if b.min_capacity is not None
+                and capacity_value >= b.min_capacity
+                and (b.max_capacity is None or capacity_value <= b.max_capacity)
+            ]
+            if len(matches) > 1:
+                raise CalculatorConfigurationError(f'Overlapping insurance {capacity_unit} brackets for {fuel}.')
+            if matches:
+                return matches[0]
+
+    # 2. Fall back to price-based brackets (e.g., when vehicle has no cc/kW spec or config uses price slabs).
     for preferred in (fuel, 'all'):
-        rows = [b for b in candidates if b.fuel_type == preferred]
+        rows = [b for b in candidates if b.fuel_type == preferred and b.basis == 'price']
         if not rows:
             continue
         matches = [b for b in rows if price >= b.min_price and (b.max_price is None or price <= b.max_price)]
@@ -419,7 +515,7 @@ def calculate_on_road_price(
     cat10_municipal_cess = _money(tax_basis_price * muni_rate)
 
     # Category 11: Comprehensive Insurance (IRDAI Compliant)
-    ins_breakdown = _calculate_irdai_insurance(base_price, fuel_type=effective_fuel, state=state)
+    ins_breakdown = _calculate_irdai_insurance(base_price, fuel_type=effective_fuel, state=state, vehicle=vehicle, variant=variant)
     cat11_insurance = Decimal(str(ins_breakdown['total_insurance']))
 
     # Category 12: FASTag Fee

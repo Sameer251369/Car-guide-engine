@@ -41,9 +41,9 @@ class InsuranceConfigInline(admin.StackedInline):
     model = InsuranceConfig
     extra = 0
     show_change_link = True
-    fields = ('idv_percent', 'petrol_od_rate', 'diesel_od_rate', 'electric_od_rate',
-              'insurance_gst_percent', 'is_active', 'effective_from', 'effective_to',
-              'source_reference', 'notes')
+    fields = ('zone', 'idv_percent', 'petrol_od_rate', 'diesel_od_rate', 'cng_od_rate', 'hybrid_od_rate',
+              'electric_od_rate', 'cng_tp_kit_3yr', 'insurance_gst_percent', 'is_active', 'effective_from',
+              'effective_to', 'source_reference', 'notes')
 
 
 @admin.register(State)
@@ -70,12 +70,13 @@ class StateAdmin(admin.ModelAdmin):
 class InsuranceBracketInline(admin.TabularInline):
     model = InsuranceBracket
     extra = 0
+    fields = ('fuel_type', 'basis', 'label', 'min_capacity', 'max_capacity', 'min_price', 'max_price', 'premium', 'od_rate')
 
 
 @admin.register(InsuranceConfig)
 class InsuranceConfigAdmin(admin.ModelAdmin):
-    list_display = ('state', 'idv_percent', 'insurance_gst_percent', 'is_active', 'effective_from', 'effective_to')
-    list_filter = ('is_active', 'state')
+    list_display = ('state', 'zone', 'idv_percent', 'insurance_gst_percent', 'is_active', 'effective_from', 'effective_to')
+    list_filter = ('is_active', 'zone', 'state')
     inlines = (InsuranceBracketInline,)
 
 

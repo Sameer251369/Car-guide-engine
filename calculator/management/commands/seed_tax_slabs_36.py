@@ -329,15 +329,18 @@ class Command(BaseCommand):
                     cess_dec = Decimal(cess_str)
                     flat_dec = Decimal(str(flat_c))
 
-                    existing = RoadTaxSlab.objects.filter(
+                    existing_slabs = RoadTaxSlab.objects.filter(
                         state=state_obj,
                         fuel_type=fuel,
                         ownership_type='all',
-                        min_price=min_dec,
-                        max_price=max_dec
-                    ).first()
+                    )
+                    overlaps_existing = any(
+                        (max_dec is None or s.min_price < max_dec)
+                        and (s.max_price is None or min_dec < s.max_price)
+                        for s in existing_slabs
+                    )
 
-                    if not existing:
+                    if not overlaps_existing:
                         RoadTaxSlab.objects.create(
                             state=state_obj,
                             fuel_type=fuel,
